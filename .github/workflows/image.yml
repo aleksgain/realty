@@ -1,4 +1,9 @@
 name: image
+
+# Each push to main tags the next version (patch by default, minor for a
+# "feat:" commit, major for "BREAKING CHANGE"), builds the image as :latest,
+# :X.Y.Z and :sha-xxxxxxx, and publishes a GitHub Release. Pushing a vX.Y.Z
+# tag by hand still works.
 on:
   push:
     branches: [main]
@@ -9,7 +14,31 @@ permissions:
   contents: read
 
 jobs:
+  tag:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      new_tag: ${{ steps.version.outputs.new_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate and push tag
+        id: version
+        uses: mathieudutour/github-tag-action@v7
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          release_branches: main
+          tag_prefix: v
+          default_bump: patch
+
   build:
+    needs: tag
+    # Also runs for hand-pushed tags and manual runs, where `tag` is skipped.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -27,8 +56,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          # A tag pushed with GITHUB_TOKEN starts no new run, so the version
+          # comes from the tag job on main and from the ref on a pushed tag.
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}},value=${{ needs.tag.outputs.new_tag }},enable=${{ needs.tag.outputs.new_tag != '' }}
             type=semver,pattern={{version}}
             type=sha,format=short
       - uses: docker/build-push-action@v6
@@ -41,11 +73,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # Pushing a vX.Y.Z tag publishes the image as :X.Y.Z (above) and a GitHub
-  # Release with notes generated from the commits since the previous tag.
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [tag, build]
+    if: >-
+      !failure() && !cancelled() &&
+      (needs.tag.outputs.new_tag != '' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -53,7 +85,7 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.tag.outputs.new_tag || github.ref_name }}
           IMAGE: ghcr.io/${{ github.repository }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
