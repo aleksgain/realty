@@ -94,100 +94,119 @@ async function runUpdate(trigger) {
   const phase = (p) => { running.phase = p; broadcast('run', status()); };
   const stats = { new: 0, priceChanges: 0, statusChanges: 0, gone: 0, evaluated: 0, candidates: 0, projects: 0, flatzoneUnits: 0 };
   log(`run ${runId} (${trigger}) started`);
+  // Each source succeeds or fails on its own, so one site answering 403 does not
+  // stop the others. A failed source writes nothing and marks none of its own
+  // listings gone: a broken source must not wipe its part of the board.
+  const failed = [];
+  let attempted = 0;
+  const source = async (name, fn) => {
+    attempted++;
+    try { await fn(); } catch (e) {
+      failed.push({ source: name, error: String(e.message || e) });
+      log(`run ${runId} ${name} failed:`, e.message || e);
+    }
+  };
   try {
     // --- novostavby.com ---
-    if (cfg.novostavby.enabled) {
-      phase('Checking novostavby.com');
-      const items = await fetchNovostavby(cfg);
-      stats.projects = items.length;
-      tx(() => {
-        for (const it of items) {
-          const row = q.listing.get(it.id);
-          if (!row) { q.insListing.run(it.id, 'novostavby', JSON.stringify(it), null, now, now, now); q.event.run(it.id, now, 'new', null); stats.new++; continue; }
-          const old = JSON.parse(row.data);
-          if (old.key !== it.key) {
-            q.event.run(it.id, now, 'status', JSON.stringify({ from: `${old.status}, move-in ${old.moveIn}`, to: `${it.status}, move-in ${it.moveIn}` }));
-            stats.statusChanges++;
+    if (cfg.novostavby.enabled) await source('novostavby', async () => {
+        phase('Checking novostavby.com');
+        const items = await fetchNovostavby(cfg);
+        stats.projects = items.length;
+        tx(() => {
+          for (const it of items) {
+            const row = q.listing.get(it.id);
+            if (!row) { q.insListing.run(it.id, 'novostavby', JSON.stringify(it), null, now, now, now); q.event.run(it.id, now, 'new', null); stats.new++; continue; }
+            const old = JSON.parse(row.data);
+            if (old.key !== it.key) {
+              q.event.run(it.id, now, 'status', JSON.stringify({ from: `${old.status}, move-in ${old.moveIn}`, to: `${it.status}, move-in ${it.moveIn}` }));
+              stats.statusChanges++;
+            }
+            if (!row.active) q.event.run(it.id, now, 'back', null);
+            q.updListing.run(JSON.stringify(it), null, now, now, it.id);
           }
-          if (!row.active) q.event.run(it.id, now, 'back', null);
-          q.updListing.run(JSON.stringify(it), null, now, now, it.id);
-        }
-        for (const { id } of q.goneList.all('novostavby', now)) { q.deactivate.run(id); q.event.run(id, now, 'gone', null); stats.gone++; }
-      });
-    }
-
-    // --- Sreality search ---
-    phase('Searching Sreality');
-    const cands = await searchSreality(cfg);
-    stats.candidates = cands.size;
-    const staleBefore = new Date(Date.now() - cfg.sreality.reevaluateDays * 864e5).toISOString();
-    const todo = [];
-    let reeval = 0;
-    tx(() => {
-      for (const [hash, c] of cands) {
-        const id = `sr-${hash}`, row = q.listing.get(id);
-        const upgrade = row && JSON.parse(row.data).v !== 4;   // older rows lack GPS, photos or house fields
-        const stale = row && (upgrade || ((!row.last_eval || row.last_eval < staleBefore) && reeval < cfg.sreality.reevaluatePerRun));
-        if (row && row.price === c.e.price_czk && !stale) {
-          if (!row.active) q.event.run(id, now, 'back', null);
-          q.touch.run(now, id);
-        } else { if (stale && !upgrade && row.price === c.e.price_czk) reeval++; todo.push([hash, c, row]); }
-      }
+          for (const { id } of q.goneList.all('novostavby', now)) { q.deactivate.run(id); q.event.run(id, now, 'gone', null); stats.gone++; }
+        });
     });
 
-    // --- Sreality detail for new, repriced and stale listings ---
-    const total = todo.length;
-    for (let i = 0; i < todo.length; i += cfg.sreality.concurrency) {
-      phase(`Reading Sreality listings ${Math.min(i + cfg.sreality.concurrency, total)} of ${total}`);
-      const batch = todo.slice(i, i + cfg.sreality.concurrency);
-      const results = await Promise.all(batch.map(([hash, c]) => evaluateSreality(cfg, hash, c).catch((e) => ({ error: e }))));
+    // --- Sreality: search, then detail for new, repriced and stale listings ---
+    await source('sreality', async () => {
+      phase('Searching Sreality');
+      const cands = await searchSreality(cfg);
+      stats.candidates = cands.size;
+      const staleBefore = new Date(Date.now() - cfg.sreality.reevaluateDays * 864e5).toISOString();
+      const todo = [];
+      let reeval = 0;
       tx(() => {
-        batch.forEach(([hash, , row], k) => {
-          const d = results[k], id = `sr-${hash}`;
-          if (!d || d.error) { if (row) q.touch.run(now, id); return; }  // keep old data; retry next run
-          stats.evaluated++;
-          if (!row) { q.insListing.run(id, 'sreality', JSON.stringify(d), d.price, now, now, now); q.event.run(id, now, 'new', null); stats.new++; return; }
-          if (row.price !== d.price) { q.event.run(id, now, 'price', JSON.stringify({ from: row.price, to: d.price })); stats.priceChanges++; }
-          if (!row.active) q.event.run(id, now, 'back', null);
-          q.updListing.run(JSON.stringify(d), d.price, now, now, id);
-        });
+        for (const [hash, c] of cands) {
+          const id = `sr-${hash}`, row = q.listing.get(id);
+          const upgrade = row && JSON.parse(row.data).v !== 4;   // older rows lack GPS, photos or house fields
+          const stale = row && (upgrade || ((!row.last_eval || row.last_eval < staleBefore) && reeval < cfg.sreality.reevaluatePerRun));
+          if (row && row.price === c.e.price_czk && !stale) {
+            if (!row.active) q.event.run(id, now, 'back', null);
+            q.touch.run(now, id);
+          } else { if (stale && !upgrade && row.price === c.e.price_czk) reeval++; todo.push([hash, c, row]); }
+        }
       });
-      await sleep(250);
-    }
-    tx(() => { for (const { id } of q.goneList.all('sreality', now)) { q.deactivate.run(id); q.event.run(id, now, 'gone', null); stats.gone++; } });
 
-    // --- Flatzone developer price lists ---
-    if (cfg.flatzone.enabled) {
-      phase('Reading developer price lists (Flatzone)');
-      const units = await searchFlatzone(cfg);
-      stats.flatzoneUnits = units.size;
-      const fresh = new Date(Date.now() - cfg.flatzone.projectRefreshDays * 864e5).toISOString();
-      const pids = [...new Set([...units.values()].map((u) => u.projectId))];
-      const need = pids.filter((id) => { const r = q.fzProject.get(id); return !r || r.fetched < fresh || JSON.parse(r.data).v !== 2; });
-      for (let i = 0; i < need.length; i += 4) {
-        phase(`Reading Flatzone projects ${Math.min(i + 4, need.length)} of ${need.length}`);
-        const got = await Promise.all(need.slice(i, i + 4).map((id) => fetchFlatzoneProject(cfg, id).catch(() => null)));
-        tx(() => got.forEach((p) => { if (p) q.fzProjectSet.run(p.id, JSON.stringify(p), now); }));
+      // --- Sreality detail for new, repriced and stale listings ---
+      const total = todo.length;
+      for (let i = 0; i < todo.length; i += cfg.sreality.concurrency) {
+        phase(`Reading Sreality listings ${Math.min(i + cfg.sreality.concurrency, total)} of ${total}`);
+        const batch = todo.slice(i, i + cfg.sreality.concurrency);
+        const results = await Promise.all(batch.map(([hash, c]) => evaluateSreality(cfg, hash, c).catch((e) => ({ error: e }))));
+        tx(() => {
+          batch.forEach(([hash, , row], k) => {
+            const d = results[k], id = `sr-${hash}`;
+            if (!d || d.error) { if (row) q.touch.run(now, id); return; }  // keep old data; retry next run
+            stats.evaluated++;
+            if (!row) { q.insListing.run(id, 'sreality', JSON.stringify(d), d.price, now, now, now); q.event.run(id, now, 'new', null); stats.new++; return; }
+            if (row.price !== d.price) { q.event.run(id, now, 'price', JSON.stringify({ from: row.price, to: d.price })); stats.priceChanges++; }
+            if (!row.active) q.event.run(id, now, 'back', null);
+            q.updListing.run(JSON.stringify(d), d.price, now, now, id);
+          });
+        });
         await sleep(250);
       }
-      const projects = new Map(pids.map((id) => { const r = q.fzProject.get(id); return [id, r ? JSON.parse(r.data) : null]; }));
-      tx(() => {
-        for (const e of units.values()) {
-          const it = flatzoneItem(cfg, e, projects.get(e.projectId));
-          const row = q.listing.get(it.id);
-          if (!row) { q.insListing.run(it.id, 'flatzone', JSON.stringify(it), it.price, now, now, now); q.event.run(it.id, now, 'new', null); stats.new++; continue; }
-          const old = JSON.parse(row.data);
-          if (row.price !== it.price) { q.event.run(it.id, now, 'price', JSON.stringify({ from: row.price, to: it.price })); stats.priceChanges++; }
-          if (old.key !== it.key) { q.event.run(it.id, now, 'status', JSON.stringify({ from: old.state === 'RESERVED' ? 'reserved' : 'available', to: it.state === 'RESERVED' ? 'reserved' : 'available' })); stats.statusChanges++; }
-          if (!row.active) q.event.run(it.id, now, 'back', null);
-          q.updListing.run(JSON.stringify(it), it.price, now, now, it.id);
-        }
-        for (const { id } of q.goneList.all('flatzone', now)) { q.deactivate.run(id); q.event.run(id, now, 'gone', null); stats.gone++; }
-      });
-    }
+      tx(() => { for (const { id } of q.goneList.all('sreality', now)) { q.deactivate.run(id); q.event.run(id, now, 'gone', null); stats.gone++; } });
+    });
 
-    q.runEnd.run(new Date().toISOString(), 1, JSON.stringify(stats), null, runId);
-    log(`run ${runId} ok`, JSON.stringify(stats));
+    // --- Flatzone developer price lists ---
+    if (cfg.flatzone.enabled) await source('flatzone', async () => {
+        phase('Reading developer price lists (Flatzone)');
+        const units = await searchFlatzone(cfg);
+        stats.flatzoneUnits = units.size;
+        const fresh = new Date(Date.now() - cfg.flatzone.projectRefreshDays * 864e5).toISOString();
+        const pids = [...new Set([...units.values()].map((u) => u.projectId))];
+        const need = pids.filter((id) => { const r = q.fzProject.get(id); return !r || r.fetched < fresh || JSON.parse(r.data).v !== 2; });
+        for (let i = 0; i < need.length; i += 4) {
+          phase(`Reading Flatzone projects ${Math.min(i + 4, need.length)} of ${need.length}`);
+          const got = await Promise.all(need.slice(i, i + 4).map((id) => fetchFlatzoneProject(cfg, id).catch(() => null)));
+          tx(() => got.forEach((p) => { if (p) q.fzProjectSet.run(p.id, JSON.stringify(p), now); }));
+          await sleep(250);
+        }
+        const projects = new Map(pids.map((id) => { const r = q.fzProject.get(id); return [id, r ? JSON.parse(r.data) : null]; }));
+        tx(() => {
+          for (const e of units.values()) {
+            const it = flatzoneItem(cfg, e, projects.get(e.projectId));
+            const row = q.listing.get(it.id);
+            if (!row) { q.insListing.run(it.id, 'flatzone', JSON.stringify(it), it.price, now, now, now); q.event.run(it.id, now, 'new', null); stats.new++; continue; }
+            const old = JSON.parse(row.data);
+            if (row.price !== it.price) { q.event.run(it.id, now, 'price', JSON.stringify({ from: row.price, to: it.price })); stats.priceChanges++; }
+            if (old.key !== it.key) { q.event.run(it.id, now, 'status', JSON.stringify({ from: old.state === 'RESERVED' ? 'reserved' : 'available', to: it.state === 'RESERVED' ? 'reserved' : 'available' })); stats.statusChanges++; }
+            if (!row.active) q.event.run(it.id, now, 'back', null);
+            q.updListing.run(JSON.stringify(it), it.price, now, now, it.id);
+          }
+          for (const { id } of q.goneList.all('flatzone', now)) { q.deactivate.run(id); q.event.run(id, now, 'gone', null); stats.gone++; }
+        });
+    });
+
+    // The run counts as a success when at least one source updated; the error
+    // field names the sources that failed.
+    const ok = failed.length < attempted;
+    stats.failed = failed.map((f) => f.source);
+    const error = failed.length ? failed.map((f) => `${f.source}: ${f.error}`).join('; ') : null;
+    q.runEnd.run(new Date().toISOString(), ok ? 1 : 0, JSON.stringify(stats), error, runId);
+    log(`run ${runId} ${ok ? (failed.length ? 'partly ok' : 'ok') : 'failed'}`, JSON.stringify(stats));
   } catch (e) {
     // Nothing is marked gone on failure: a broken source must not wipe the board.
     q.runEnd.run(new Date().toISOString(), 0, JSON.stringify(stats), String(e.message || e), runId);
