@@ -440,11 +440,13 @@ footer { color: var(--muted); font-size: 13px; padding: 0 0 40px; }
     const s = runState; if (!s) return;
     const bar = $('runbar'), txt = $('runtext'), btn = $('runBtn');
     bar.hidden = false;
-    bar.classList.toggle('bad', !!(s.lastRun && !s.lastRun.ok && !s.running));
+    // Red when the last run failed outright or any source in it failed.
+    bar.classList.toggle('bad', !!(s.lastRun && (!s.lastRun.ok || s.lastRun.error) && !s.running));
     if (s.running) { txt.textContent = `Checking for updates: ${s.running.phase}…`; btn.disabled = true; return; }
     btn.disabled = false;
     const parts = [];
     if (s.lastRun && !s.lastRun.ok) parts.push(`Last check failed at ${fmtWhen(s.lastRun.finished)} (${s.lastRun.error}).`);
+    else if (s.lastRun && s.lastRun.error) parts.push(`Some sources failed at ${fmtWhen(s.lastRun.finished)} and kept their previous listings (${s.lastRun.error}).`);
     if (s.lastOk) {
       const st = s.lastOk.stats || {};
       const bits = [st.new ? `${st.new} new` : null, st.priceChanges ? `${st.priceChanges} price changes` : null, st.gone ? `${st.gone} gone` : null].filter(Boolean);
